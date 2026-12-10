@@ -1,0 +1,38 @@
+name: checks
+
+# Cheap checks, so a broken script is caught on the PR instead of on the
+# GPU server whose fans it drives.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python syntax
+        run: git ls-files -z '*.py' | xargs -0 -r python -m py_compile
+      - name: Unit tests (config and fan model; no iLO or GPU needed)
+        run: python -m unittest discover -s tests -v
+      - name: CLI starts
+        run: python ilo_fan.py --help > /dev/null
+      - name: Shell syntax and shellcheck
+        # shellcheck is preinstalled on GitHub's Ubuntu runners
+        run: |
+          bash -n install.sh
+          shellcheck --severity=warning install.sh
