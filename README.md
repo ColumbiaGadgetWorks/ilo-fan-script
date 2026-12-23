@@ -40,8 +40,8 @@ loop asks for the most. `ilo-fan` never touches those loops or any maximum. It o
 raises each fan's **minimum** with `fan p N min X`, so the iLO can still spin a fan
 faster on its own if a CPU or drive gets hot.
 
-Every 2 seconds it reads each GPU with `nvidia-smi` (and, optionally, vLLM's request
-count) and works out a fan floor from three parts:
+Every 2 seconds it reads each GPU with `nvidia-smi` (temperature, memory temperature,
+power, utilization) and, optionally, vLLM's request count, and works out a fan floor from three parts:
 
 1. **Feedforward from power (the prediction).** GPU power jumps within a second of a
    request starting; temperature takes about a minute to follow. The steady-state
@@ -60,10 +60,12 @@ count) and works out a fan floor from three parts:
    GPU power is smoothed (`power_tau_s`, 20 s) before it goes into the model.
    Prefill power swings between ~100 and 230 W from second to second, and the
    temperature only follows the average.
-2. **vLLM anticipation.** If `vllm_metrics_url` is set, a running or queued request
-   counts as `busy_power_w` (100 W, the decode level) right away, before the GPU even
-   ramps. That sets a ~28 % floor; heavier prompts raise it as soon as the measured
-   power follows.
+2. **Anticipation.** A GPU that has been busy (20 % utilization or more) for 4 s counts
+   as drawing `gpu_busy_power_w` (100 W unless set, one number or one per GPU) until it
+   goes idle, so the fans don't wait for the smoothed power. It works with any inference
+   server; shorter jobs are ignored so they don't spin the fans up. If `vllm_metrics_url`
+   is set, a running or queued vLLM request counts as `busy_power_w` right away, before
+   the GPU even ramps. Heavier loads raise the floor as the measured power follows.
 3. **Feedback.** A slow integral trim raises the floor if the GPU runs hotter than
    the model predicts (dust, a warm room) and lets it drift back when it doesn't.
    There is no trend term: an earlier version projected the temperature trend 30 s
@@ -72,16 +74,19 @@ count) and works out a fan floor from three parts:
    the feedforward already covered. A load step can overshoot the target by a few
    degrees for a minute; the GPU only throttles in the 80s.
 
-The result is rounded **up** to a step (`0, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80,
-100 %`, where 0 means "stock iLO curve"):
+The result is rounded **up** to a step (`0, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70,
+75, 80, 100 %`, where 0 means "stock iLO curve"):
 
 - **Up:** immediately.
 - **Down:** only after `hold_s` (120 s) without high demand, then one step every 30 s.
   Chat traffic comes in bursts; this stops the fans from hunting.
-- **Emergency:** at 84 °C every configured fan goes to 100 %.
+- **Emergency:** when a GPU chip or its memory reaches 80 °C, every configured fan goes
+  to 100 %.
+- **No GPU readings:** after 3 failed `nvidia-smi` reads in a row the floor goes to at
+  least 70 % and stays there until readings return.
 
-When a request arrives, the floor goes to the decode level on the first check while
-the GPU is still cool; a heavy prompt raises it within seconds as the measured power
+When a request arrives, the floor goes to the expected level within seconds while the
+GPU is still cool; a heavy prompt raises it within seconds as the measured power
 follows, about a minute before the heat arrives.
 
 ### Talking to the iLO
@@ -166,6 +171,10 @@ uses the defaults in `ilo_fan.py`.
   Results, `fit.json` and a `summary.txt` land in `/root/thermal-test/<time>/`;
   copy the fitted numbers into `ilo-fan.toml`. `calibrate` and `validate` run the
   halves on their own; `validate --set model.k=1.1` tries other values.
+- **`gpu_busy_power_w`**: the power assumed for a GPU that has been busy for
+  `gpu_busy_after_s`. With a different model on each GPU, give a list such as
+  `[130, 180]`. Staying below the measured average keeps short chats quieter; the
+  measured power takes over from there.
 - **`busy_power_w`**: the power assumed while vLLM has a request but the GPU hasn't
   ramped yet. Use the decode level (`thermal_test.py` reports it): heavy prompts are
   caught by the measured power a second later anyway, and a prefill-level number
