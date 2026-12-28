@@ -30,7 +30,7 @@ jobs:
       - name: Unit tests (config and fan model; no iLO or GPU needed)
         run: python -m unittest discover -s tests -v
       - name: CLI starts
-        run: python ilo_fan.py --help > /dev/null
+        run: python ilo_fan.py --help > /dev/null && python quiet_web.py --help > /dev/null
       - name: Shell syntax and shellcheck
         # shellcheck is preinstalled on GitHub's Ubuntu runners
         run: |

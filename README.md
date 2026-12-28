@@ -150,6 +150,22 @@ This puts the script in `/opt/ilo-fan` (own venv with paramiko), creates
 /opt/ilo-fan/venv/bin/python /opt/ilo-fan/ilo_fan.py run --dry-run
 ```
 
+## Quiet mode
+
+A phone-friendly page that makes the server quieter for 1, 2, 4 or 8 hours by capping GPU power.
+
+- `quiet_web.py` (port 8030, own user, no login) only saves an end time to a file.
+- `ilo_fan.py` reads that file, checks it, sets the power limit and goes back to
+  `failsafe.normal_limit_w` when the time is up. A reboot or restart changes nothing.
+- A busy GPU is never assumed to draw more than its power limit, so the fans come down too.
+  They go straight to the lower speed instead of the usual slow step-down.
+- The overheating rules still apply, and the failsafe's lower limit wins over the end of quiet mode.
+- With `until_file` set, ilo-fan owns the power limit: a manual `nvidia-smi -pl` is undone.
+
+To turn it on, set `until_file` and `status_file` under `[quiet]` (paths in
+`ilo-fan.toml.example`), restart `ilo-fan`, allow port 8030 from your own network only, and run
+`systemctl enable --now quiet-web`.
+
 ## Tuning
 
 All settings are in [ilo-fan.toml.example](ilo-fan.toml.example); anything left out
@@ -189,6 +205,7 @@ uses the defaults in `ilo_fan.py`.
 | `thermal_test.py` | load test: calibrate and fit the thermal model, validate the controller |
 | `ilo-fan.toml.example` | config template |
 | `ilo-fan.service` | systemd unit |
+| `quiet_web.py`, `quiet-web.service` | quiet-mode page and its systemd unit |
 | `install.sh` | installer |
 | `docs/flashing-guide.md` | how to flash the patched iLO firmware |
 
