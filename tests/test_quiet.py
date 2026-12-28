@@ -71,13 +71,37 @@ class QuietController(Files):
         self.assertEqual(self.limits(), [250, 250])
         self.assertEqual(self.ctl.step, 50)
         self.write(int(time.time()) + 3600)
-        self.run_for(600)
+        self.run_for(6)
         self.assertEqual(self.limits(), [100, 100])
         self.assertEqual(self.ctl.step, 30)      # a capped GPU cannot draw 180 W
         self.write(0)
         self.run_for(4)
         self.assertEqual(self.limits(), [250, 250])
         self.run_for(4)
+        self.assertEqual(self.ctl.step, 50)
+
+    def test_no_fast_drop_until_the_cap_is_real(self):
+        self.run_for(10)
+        self.ctl.set_power = lambda gpus, watts: None    # nvidia-smi refuses
+        self.write(int(time.time()) + 3600)
+        self.run_for(60)
+        self.assertEqual(self.ctl.step, 50)
+
+    def test_no_fast_drop_after_a_hot_moment(self):
+        self.run_for(10)
+        self.write(int(time.time()) + 3600)
+        self.gpus[0]["temp_c"] = 81.0
+        self.run_for(6)
+        self.assertEqual(self.ctl.step, 100)
+        self.gpus[0]["temp_c"] = 60.0
+        self.run_for(60)
+        self.assertEqual(self.ctl.step, 100)
+
+    def test_normal_load_still_steps_down_slowly(self):
+        self.run_for(10)
+        for g in self.gpus:
+            g.update(util_pct=0.0, power_w=40.0)
+        self.run_for(100)
         self.assertEqual(self.ctl.step, 50)
 
     def test_expiry(self):

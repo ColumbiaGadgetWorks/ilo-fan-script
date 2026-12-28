@@ -324,6 +324,7 @@ class Controller:
         self.retry_at = 0.0
         self.power_reduced = False
         self.quiet_until = None
+        self.quiet_drop = False       # quiet mode just began: skip the slow step-down
         self.limit_retry_at = 0.0
         self.status_error = None
         self.busy_since = {}          # GPU index -> when it became busy
@@ -365,6 +366,9 @@ class Controller:
             alpha = 1.0 - math.exp(-max(now - self.p_time, 0.0) / c["power_tau_s"])
             self.p_smooth += alpha * (p_now - self.p_smooth)
         self.p_time = now
+        limits = [g.get("limit_w") or 0.0 for g in gpus]
+        if min(limits) > 0:     # the average cannot stay above the highest power limit
+            self.p_smooth = min(self.p_smooth, max(limits))
         p_ff = self.p_smooth
         if busy:
             p_ff = max(p_ff, a["busy_power_w"])
@@ -423,6 +427,11 @@ class Controller:
         elif target_step > self.step:
             new = target_step                   # ramp up at once
             self.last_high = now
+            self.quiet_drop = False
+        elif self.quiet_drop and self.capped(gpus):
+            new = target_step                   # the load cannot come back: go straight down
+            self.last_down = now
+            self.quiet_drop = False
         elif target_step == self.step:
             self.last_high = now
         elif (now - self.last_high >= c["hold_s"]
@@ -494,6 +503,10 @@ class Controller:
             self.power_reduced = False
             log(f"failsafe cleared, power limit -> {f['normal_limit_w']} W")
 
+    def capped(self, gpus):
+        """True once every GPU reports the quiet-mode limit (or lower)."""
+        return all(0 < g["limit_w"] <= self.cfg["quiet"]["limit_w"] + 0.5 for g in gpus)
+
     def power_limits(self, gpus, now):
         """Quiet mode: keep every GPU at the limit that applies right now."""
         if not self.cfg["quiet"]["until_file"] or self.ilo.dry:
@@ -503,6 +516,7 @@ class Controller:
             self.limit_retry_at = 0.0
             log(f"quiet mode until {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(until))}"
                 if until else "quiet mode off")
+            self.quiet_drop = bool(until) and not self.quiet_until
             self.quiet_until = until
         want = self.cfg["quiet"]["limit_w"] if until else self.cfg["failsafe"]["normal_limit_w"]
         if self.power_reduced:      # the failsafe wins, also when quiet mode ends

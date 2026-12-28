@@ -158,6 +158,7 @@ A phone-friendly page that makes the server quieter for 1, 2, 4 or 8 hours by ca
 - `ilo_fan.py` reads that file, checks it, sets the power limit and goes back to
   `failsafe.normal_limit_w` when the time is up. A reboot or restart changes nothing.
 - A busy GPU is never assumed to draw more than its power limit, so the fans come down too.
+  They go straight to the lower speed instead of the usual slow step-down.
 - The overheating rules still apply, and the failsafe's lower limit wins over the end of quiet mode.
 - With `until_file` set, ilo-fan owns the power limit: a manual `nvidia-smi -pl` is undone.
 

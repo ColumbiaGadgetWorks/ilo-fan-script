@@ -95,7 +95,7 @@ def render(status, saved, now, tz):
     elif status.get("quiet_until"):
         state = f"Quiet until {clock(status['quiet_until'], now, tz)}"
         note = ("The GPUs are power limited, so AI jobs run slower. "
-                "The fans take a few minutes to slow down.")
+                "The fans take about a minute to slow down.")
     else:
         state, note = "Normal operation", "The GPUs can use full power."
     if status is not None and saved != status.get("quiet_until"):
