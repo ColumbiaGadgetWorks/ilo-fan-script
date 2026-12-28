@@ -7,7 +7,8 @@ the controller would do.
 
 The iLO cannot see third-party GPU temperatures, so its fans ignore GPU heat. This
 script reads the GPUs with nvidia-smi (and optionally vLLM's request count), predicts
-from GPU power what fan speed holds the target temperature, and raises the iLO's per-fan *minimum* speed
+from GPU power what fan speed holds the target temperature, and raises the iLO's per-fan
+*minimum* speed
 (`fan p N min X`). It never lowers a maximum, so the iLO's own control loops still
 work on top and can always spin the fans faster.
 
@@ -45,10 +46,14 @@ DEFAULTS = {
     "control": {
         "interval_s": 2.0,       # how often GPUs are read (local, cheap)
         "target_c": 70.0,        # GPU temperature to hold under load
-        "emergency_c": 84.0,     # at or above this: all configured fans 100%
+        "emergency_c": 80.0,     # GPU chip or memory at or above this: all
+                                 # configured fans 100% (V100 max operating: 83/85 C)
+        "read_fail_after": 3,    # failed GPU reads in a row before the fans go up
+        "read_fail_pct": 70,     # floor while the GPUs cannot be read
         "ambient_c": 25.0,       # effective air temperature at the GPUs (fitted; inlet
                                  # was 19 C, the rest is preheat inside the chassis)
-        "steps_pct": [0, 25, 30, 35, 40, 45, 50, 55, 60, 70, 80, 100],  # 0 = stock iLO curve
+        "steps_pct": [0, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80,
+                      100],      # 0 = stock iLO curve
         "power_tau_s": 20.0,     # smoothing for the power feedforward (prefill spikes)
         "hold_s": 120,           # wait after the last high demand before stepping down
         "step_down_every_s": 30, # then step down one level at a time
@@ -71,6 +76,11 @@ DEFAULTS = {
         "k": 1.06,
     },
     "anticipate": {
+        # A GPU busy for gpu_busy_after_s counts as drawing gpu_busy_power_w, so the
+        # fans don't wait for the smoothed power. Works with any inference server.
+        "gpu_util_pct": 20.0,         # utilization that counts as busy; 0 = off
+        "gpu_busy_after_s": 4.0,      # ignore jobs shorter than this
+        "gpu_busy_power_w": 100.0,    # one number, or a list with one per GPU index
         # Read vLLM's /metrics so fans start before power or temperature rise.
         "vllm_metrics_url": "",       # e.g. http://127.0.0.1:8000/metrics
         "busy_power_w": 100.0,        # assumed draw while a request is running
@@ -112,19 +122,44 @@ def log(msg):
 
 # ---------------------------------------------------------------- inputs
 
+def number(text, default=None):
+    """nvidia-smi writes [N/A] (or N/A) for a value the card does not have."""
+    try:
+        return float(text)
+    except ValueError:
+        return default
+
+
 def read_gpus():
-    """Return a list of dicts: index, temp_c, power_w, limit_w."""
+    """Return a list of dicts: index, temp_c, mem_c (None if the card has no memory
+    sensor), power_w, limit_w, util_pct. Raises if no chip temperature can be read."""
     out = subprocess.run(
-        ["nvidia-smi", "--query-gpu=index,temperature.gpu,power.draw,power.limit",
+        ["nvidia-smi", "--query-gpu=index,temperature.gpu,power.draw,power.limit,"
+         "temperature.memory,utilization.gpu",
          "--format=csv,noheader,nounits"],
         capture_output=True, text=True, timeout=10, check=True).stdout
     gpus = []
     for line in out.strip().splitlines():
-        idx, t, p, lim = [x.strip() for x in line.split(",")]
-        gpus.append({"index": int(idx), "temp_c": float(t),
-                     "power_w": float(p) if p not in ("[N/A]", "") else 0.0,
-                     "limit_w": float(lim) if lim not in ("[N/A]", "") else 0.0})
+        idx, t, p, lim, mem, util = [x.strip() for x in line.split(",")]
+        gpus.append({"index": int(idx), "temp_c": float(t), "mem_c": number(mem),
+                     "power_w": number(p, 0.0), "limit_w": number(lim, 0.0),
+                     "util_pct": number(util, 0.0)})
+    if not gpus:
+        raise RuntimeError("nvidia-smi listed no GPUs")
     return gpus
+
+
+def hottest(gpus):
+    """Highest temperature of any GPU chip or memory."""
+    return max(t for g in gpus for t in (g["temp_c"], g.get("mem_c")) if t is not None)
+
+
+def gpu_busy_power(cfg, index):
+    """Expected draw (W) of this GPU while it works."""
+    p = cfg["anticipate"]["gpu_busy_power_w"]
+    if isinstance(p, list):
+        return float(p[index]) if index < len(p) else float(max(p, default=0.0))
+    return float(p)
 
 
 def read_vllm_busy(url):
@@ -261,9 +296,23 @@ class Controller:
         self.last_status = 0.0
         self.retry_at = 0.0
         self.power_reduced = False
+        self.busy_since = {}          # GPU index -> when it became busy
+        self.read_failures = 0
         self.csv = None
         if cfg["log"]["csv"]:
             self.csv = open(cfg["log"]["csv"], "a", buffering=1)
+
+    def active_gpus(self, gpus, now):
+        """GPUs that have been busy for at least gpu_busy_after_s."""
+        a = self.cfg["anticipate"]
+        active = []
+        for g in gpus:
+            i = g["index"]
+            if a["gpu_util_pct"] <= 0 or g.get("util_pct", 0.0) < a["gpu_util_pct"]:
+                self.busy_since.pop(i, None)
+            elif now - self.busy_since.setdefault(i, now) >= a["gpu_busy_after_s"]:
+                active.append(g)
+        return active
 
     def demand(self, gpus, busy, now):
         """Return (wanted_pct, details) for the hottest-demand GPU."""
@@ -284,6 +333,10 @@ class Controller:
         p_ff = self.p_smooth
         if busy:
             p_ff = max(p_ff, a["busy_power_w"])
+        active = self.active_gpus(gpus, now)
+        if active:
+            p_ff = max(p_ff, max(gpu_busy_power(self.cfg, g["index"]) for g in active))
+            busy = True
         ff = fan_needed(self.cfg, p_ff, c["target_c"], c["ambient_c"])
 
         # Feedback: a slow trim on the actual error corrects model error (dust, a warm
@@ -301,7 +354,7 @@ class Controller:
         idle = (p_ff < c["idle_power_w"] and not busy and t < c["target_c"] - 10)
         if idle:
             want = 0.0
-        if t >= c["emergency_c"]:
+        if hottest(gpus) >= c["emergency_c"]:
             want = 100.0
         return want, {"temp": t, "power": p_ff, "ff": ff,
                       "trim": self.trim, "busy": busy}
@@ -316,7 +369,14 @@ class Controller:
 
     def tick(self, now):
         c = self.cfg["control"]
-        gpus = read_gpus()
+        try:
+            gpus = read_gpus()
+        except Exception as e:
+            self.blind(e, now)
+            return
+        if self.read_failures:
+            log(f"GPU readings are back after {self.read_failures} failed reads")
+            self.read_failures = 0
         busy = read_vllm_busy(self.cfg["anticipate"]["vllm_metrics_url"])
         want, d = self.demand(gpus, bool(busy), now)
         target_step = self.quantize(want)
@@ -350,15 +410,37 @@ class Controller:
                 self.last_sent = now
             else:
                 self.retry_at = now + 30  # iLO unreachable: don't hammer it
-        self.failsafe(gpus, d["temp"])
+        self.failsafe(gpus, hottest(gpus))
 
         if now - self.last_status >= c["status_every_s"]:
             self.last_status = now
-            log(f"status gpu {d['temp']:.0f}C {d['power']:.0f}W floor {self.step}% "
+            mem = [g["mem_c"] for g in gpus if g.get("mem_c") is not None]
+            log(f"status gpu {d['temp']:.0f}C"
+                f"{f' mem {max(mem):.0f}C' if mem else ''} "
+                f"{d['power']:.0f}W floor {self.step}% "
                 f"want {want:.0f}%{' busy' if d['busy'] else ''}")
         if self.csv:
             self.csv.write(f"{time.time():.0f},{d['temp']:.1f},{d['ff']:.1f},{d['power']:.1f},"
                            f"{int(bool(d['busy']))},{want:.1f},{self.step}\n")
+
+    def blind(self, err, now):
+        """The GPUs cannot be read: raise the floor instead of trusting the last one."""
+        c = self.cfg["control"]
+        self.read_failures += 1
+        if self.read_failures <= c["read_fail_after"] or self.read_failures % 30 == 0:
+            log(f"GPU read failed ({self.read_failures} in a row): {err}")
+        if self.read_failures < c["read_fail_after"]:
+            return
+        self.last_high = now
+        new = max(self.step or 0, c["read_fail_pct"])
+        due = now - self.last_sent >= c["reapply_s"]
+        if (new != self.step or due) and now >= self.retry_at:
+            log(f"no GPU readings: fan floor -> {new}%")
+            if self.ilo.set_floor(new):
+                self.step = new
+                self.last_sent = now
+            else:
+                self.retry_at = now + 30
 
     def failsafe(self, gpus, temp):
         f = self.cfg["failsafe"]
@@ -417,7 +499,9 @@ def cmd_status(cfg, args):
     busy = read_vllm_busy(cfg["anticipate"]["vllm_metrics_url"])
     for g in gpus:
         need = fan_needed(cfg, g["power_w"], c["target_c"], c["ambient_c"])
-        print(f"GPU {g['index']}: {g['temp_c']:.0f}C {g['power_w']:.0f}W "
+        mem = "" if g["mem_c"] is None else f"(memory {g['mem_c']:.0f}C) "
+        print(f"GPU {g['index']}: {g['temp_c']:.0f}C {mem}{g['power_w']:.0f}W "
+              f"{g['util_pct']:.0f}% busy "
               f"(limit {g['limit_w']:.0f}W) -> model wants {need:.0f}% fans "
               f"for {c['target_c']:.0f}C")
     print(f"vLLM busy: {busy}")
