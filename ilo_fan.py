@@ -22,7 +22,9 @@ Subcommands:
 """
 
 import argparse
+import json
 import math
+import os
 import re
 import signal
 import subprocess
@@ -94,6 +96,15 @@ DEFAULTS = {
         "reduced_limit_w": 100,
         "after_failures": 2,
     },
+    "quiet": {
+        # Quiet mode: cap GPU power until the time in this file (Unix seconds), so the
+        # fans can slow down. quiet_web.py writes it. "" = off. When on, ilo-fan owns
+        # the power limit: failsafe.normal_limit_w applies whenever it is not quiet.
+        "until_file": "",
+        "status_file": "",       # JSON for the web page, e.g. /run/ilo-fan/status.json
+        "limit_w": 100,
+        "max_hours": 8,          # an end time further away than this is ignored
+    },
     "log": {"csv": ""},  # optional CSV path for tuning
 }
 
@@ -160,6 +171,22 @@ def gpu_busy_power(cfg, index):
     if isinstance(p, list):
         return float(p[index]) if index < len(p) else float(max(p, default=0.0))
     return float(p)
+
+
+def read_quiet_until(cfg, wall):
+    """End of quiet mode (Unix seconds), or None when it is off, over or invalid.
+    The web page's user owns the file, so nothing in it is trusted."""
+    q = cfg["quiet"]
+    if not q["until_file"]:
+        return None
+    try:
+        fd = os.open(q["until_file"], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as f:
+            until = int(f.read(20))
+    except (OSError, ValueError):
+        return None
+    return until if wall < until <= wall + q["max_hours"] * 3600 + 60 else None
 
 
 def read_vllm_busy(url):
@@ -296,6 +323,9 @@ class Controller:
         self.last_status = 0.0
         self.retry_at = 0.0
         self.power_reduced = False
+        self.quiet_until = None
+        self.limit_retry_at = 0.0
+        self.status_error = None
         self.busy_since = {}          # GPU index -> when it became busy
         self.read_failures = 0
         self.csv = None
@@ -313,6 +343,11 @@ class Controller:
             elif now - self.busy_since.setdefault(i, now) >= a["gpu_busy_after_s"]:
                 active.append(g)
         return active
+
+    def busy_power(self, g):
+        """Expected draw of a busy GPU: never more than its power limit allows."""
+        p, limit = gpu_busy_power(self.cfg, g["index"]), g.get("limit_w") or 0.0
+        return min(p, limit) if limit > 0 else p
 
     def demand(self, gpus, busy, now):
         """Return (wanted_pct, details) for the hottest-demand GPU."""
@@ -335,7 +370,7 @@ class Controller:
             p_ff = max(p_ff, a["busy_power_w"])
         active = self.active_gpus(gpus, now)
         if active:
-            p_ff = max(p_ff, max(gpu_busy_power(self.cfg, g["index"]) for g in active))
+            p_ff = max(p_ff, max(self.busy_power(g) for g in active))
             busy = True
         ff = fan_needed(self.cfg, p_ff, c["target_c"], c["ambient_c"])
 
@@ -411,6 +446,8 @@ class Controller:
             else:
                 self.retry_at = now + 30  # iLO unreachable: don't hammer it
         self.failsafe(gpus, hottest(gpus))
+        self.power_limits(gpus, now)
+        self.write_status(gpus)
 
         if now - self.last_status >= c["status_every_s"]:
             self.last_status = now
@@ -456,6 +493,42 @@ class Controller:
             self.set_power(gpus, f["normal_limit_w"])
             self.power_reduced = False
             log(f"failsafe cleared, power limit -> {f['normal_limit_w']} W")
+
+    def power_limits(self, gpus, now):
+        """Quiet mode: keep every GPU at the limit that applies right now."""
+        if not self.cfg["quiet"]["until_file"] or self.ilo.dry:
+            return
+        until = read_quiet_until(self.cfg, time.time())
+        if until != self.quiet_until:
+            self.limit_retry_at = 0.0
+            log(f"quiet mode until {time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(until))}"
+                if until else "quiet mode off")
+            self.quiet_until = until
+        want = self.cfg["quiet"]["limit_w"] if until else self.cfg["failsafe"]["normal_limit_w"]
+        if self.power_reduced:      # the failsafe wins, also when quiet mode ends
+            want = min(want, self.cfg["failsafe"]["reduced_limit_w"])
+        off = [g for g in gpus if g["limit_w"] > 0 and abs(g["limit_w"] - want) > 0.5]
+        if off and now >= self.limit_retry_at:
+            log(f"power limit -> {want} W (GPU {', '.join(str(g['index']) for g in off)})")
+            self.set_power(off, want)
+            self.limit_retry_at = now + 30  # a refused limit must not be retried every tick
+
+    def write_status(self, gpus):
+        path = self.cfg["quiet"]["status_file"]
+        if not path:
+            return
+        data = {"time": int(time.time()), "quiet_until": self.quiet_until,
+                "fan_floor_pct": self.step, "failsafe": self.power_reduced,
+                "gpus": [{k: g[k] for k in ("index", "temp_c", "power_w", "limit_w")}
+                         for g in gpus]}
+        try:
+            with open(path + ".tmp", "w") as f:
+                json.dump(data, f)
+            os.replace(path + ".tmp", path)
+        except OSError as e:
+            if self.status_error != str(e):
+                log(f"cannot write {path}: {e}")
+            self.status_error = str(e)
 
     @staticmethod
     def set_power(gpus, watts):

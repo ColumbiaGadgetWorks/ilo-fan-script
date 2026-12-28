@@ -46,5 +46,12 @@ hot_c = 82                     # iLO unreachable and GPU this hot: cap power
 normal_limit_w = 250           # the card's normal power limit, restored after
 reduced_limit_w = 100
 
+[quiet]
+# Quiet mode: a power cap until a chosen time, set from quiet_web.py's page.
+until_file = ""                # "/var/lib/ilo-fan-quiet/until" turns it on
+status_file = ""               # "/run/ilo-fan/status.json"
+limit_w = 100                  # power limit per GPU while quiet
+max_hours = 8
+
 [log]
 csv = ""                       # e.g. "/var/log/ilo-fan.csv" while tuning

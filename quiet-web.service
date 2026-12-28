@@ -1,0 +1,29 @@
+[Unit]
+Description=Quiet-mode page for the GPUs (ilo-fan)
+After=network.target
+
+[Service]
+# Only writes an end time; ilo-fan checks it and sets the power limits.
+ExecStart=/usr/bin/python3 -I /opt/ilo-fan/quiet_web.py --port 8030
+User=quiet-web
+StateDirectory=ilo-fan-quiet
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+MemoryMax=128M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

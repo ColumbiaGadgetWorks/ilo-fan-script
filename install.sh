@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 
 install -d /opt/ilo-fan /etc/ilo-fan
 chmod 700 /etc/ilo-fan
-install -m 755 ilo_fan.py thermal_test.py /opt/ilo-fan/
+install -m 755 ilo_fan.py thermal_test.py quiet_web.py /opt/ilo-fan/
 
 # paramiko 4+ dropped diffie-hellman-group14-sha1 and ssh-rsa host keys, the only
 # ones iLO 4 offers, so pin 3.x.
@@ -28,7 +28,9 @@ if [ ! -f /etc/ilo-fan/id_rsa ]; then
   ssh-keygen -q -t rsa -b 2048 -m PEM -N "" -C "ilo-fan@$(cat /etc/hostname)" -f /etc/ilo-fan/id_rsa
 fi
 
-install -m 644 ilo-fan.service /etc/systemd/system/ilo-fan.service
+id quiet-web >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/bin/nologin quiet-web
+
+install -m 644 ilo-fan.service quiet-web.service /etc/systemd/system/
 systemctl daemon-reload
 
 cat <<EOF
@@ -44,6 +46,8 @@ $(cat /etc/ilo-fan/id_rsa.pub)
     /opt/ilo-fan/venv/bin/python /opt/ilo-fan/ilo_fan.py test
     /opt/ilo-fan/venv/bin/python /opt/ilo-fan/ilo_fan.py probe
  4. systemctl enable --now ilo-fan && journalctl -fu ilo-fan
+
+Optional quiet-mode page: see "Quiet mode" in README.md.
 
 Without the patched firmware you can still watch what it would do:
     /opt/ilo-fan/venv/bin/python /opt/ilo-fan/ilo_fan.py run --dry-run
